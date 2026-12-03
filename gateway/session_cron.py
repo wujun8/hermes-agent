@@ -10,12 +10,14 @@ import json
 import os
 from pathlib import Path
 import threading
+import uuid
+from functools import partial
 
 from gateway.session_contract import SessionActor, SessionRef
 from gateway.session_persistence import authority_persistence
 from persistence.authority.bindings import cron_request_id
 from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
-from persistence.core.errors import AuthorityRefusal
+from persistence.core.errors import AuthorityRefusal, PersistenceError
 
 _execution: ContextVar[tuple | None] = ContextVar('cron_owner_execution', default=None)
 _owners = {}
@@ -40,7 +42,7 @@ def owner_for_home(home):
     return None
 
 
-async def _admit_local_delivery(authority, chat_id, text, metadata):
+async def _admit_local_delivery(authority, chat_id, text, metadata, request_id):
     from gateway.config import Platform
     from gateway.session_authorities import owner_scope
     from gateway.session_automation import admit_route_wake
@@ -53,29 +55,44 @@ async def _admit_local_delivery(authority, chat_id, text, metadata):
             # not mounted (a restart): it mounts off the chat, or on it when the chat names it again.
             restore_routed_session(authority, chat_id)
         elif live is None or live.source is None or live.source.platform == Platform.LOCAL:
+            store = authority_persistence(authority)
+            if live is None:
+                row = await asyncio.to_thread(store.sessions.get, chat_id)
+                if row is not None and row.source == 'desktop' and not row.chat_id and not row.session_key:
+                    # The classic Desktop owns its transcript. A finished cron result needs no
+                    # model, new route or adoption. The writer rechecks ownership and turn fences.
+                    from gateway.owner_identity import host_owner_subject
+                    from gateway.session_runtime_workers import tracked_write
+                    await tracked_write(authority, partial(
+                        store.bindings.note_desktop_cron_result, epoch=authority.epoch, session_id=chat_id,
+                        subject=host_owner_subject(), delivery_id=request_id, text=text,
+                        diagnostic=metadata.get('notification_category') == 'diagnostic', gate=authority.gate_refusal))
+                    return True
             restore_local_session(authority, chat_id)  # a chat closed before this fire, as for completions
         source = authority.sessions[chat_id].source
         # Off the chat its app viewers take it (as a note); back on the chat (its /resume) it is that
         # conversation's own turn there.
         adapter = (local_adapter_map(authority)[Platform.LOCAL] if source.platform == Platform.LOCAL
                    else authority.runner._adapter_for_source(source))
-        return await admit_route_wake(authority.runner, adapter, source, text, 'cron', metadata)
+        return await admit_route_wake(authority.runner, adapter, source, text, 'cron', metadata, request_id=request_id)
 
 
-def deliver_to_local_chat(home, chat_id, text, *, diagnostic=False):
-    """Admit a cron result into local chat *chat_id*'s FIFO; at the head it is written into the chat's
-    history as a note, never a turn (``session_completion_notes``). A local chat has no push transport
+def deliver_to_local_chat(home, chat_id, text, *, diagnostic=False, execution_id=None):
+    """Deliver a cron result as a note. A routed local chat uses its FIFO (``session_completion_notes``);
+    an unrouted, explicitly owner-stamped Desktop transcript commits the note between turns.
+    A local chat has no push transport
     (``LocalSessionAdapter.send`` only acknowledges a turn's own output), so only the owner in this
-    process can deliver. Called off the owner loop; None once admitted, else the error."""
+    process can deliver. Called off the owner loop; None once committed or admitted, else the error."""
     owner = owner_for_home(home)
     if owner is None:
         return f"local chat {chat_id}: no gateway in this process owns its session"
     authority, loop = owner
     metadata = {'notification_category': 'diagnostic'} if diagnostic else {}
+    request_id = json.dumps(['cron-note', execution_id or uuid.uuid4().hex, diagnostic], separators=(',', ':'))
     try:
         admitted = asyncio.run_coroutine_threadsafe(
-            _admit_local_delivery(authority, chat_id, text, metadata), loop).result(timeout=60)
-    except (AuthorityRefusal, KeyError, TimeoutError) as exc:  # unknown chat, refused admission, stalled owner
+            _admit_local_delivery(authority, chat_id, text, metadata, request_id), loop).result(timeout=60)
+    except (PersistenceError, KeyError, TimeoutError) as exc:  # unknown chat, refused admission, stalled owner
         return f"local chat {chat_id}: delivery not confirmed: {exc!r}"
     return None if admitted else f"local chat {chat_id}: delivery refused: the chat has no committed route"
 
@@ -200,7 +217,6 @@ async def operation(authority, name, params, actor=None):
         # The job id, jobs file and gateway config belong to the OWNING profile.
         with owner_scope(authority):
             ref, request_id = _create(authority, actor, params)
-        from functools import partial
         from gateway.session_runtime_workers import tracked_write
         if isinstance(ref, dict):
             # The creation commit waits on the writer off the owner loop, like session.create (N50).

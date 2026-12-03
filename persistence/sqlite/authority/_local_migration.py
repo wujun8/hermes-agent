@@ -48,3 +48,34 @@ def bind_legacy_target(holder, conn, receipt, owner=None):
     conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (key, _json({
         'session_id': receipt['session_id'], 'profile_id': receipt['profile_id'],
         'principal_id': receipt['principal_id'], 'legacy_session_id': target})))
+
+
+def note_desktop_cron_result(holder, epoch, sid, subject, delivery_id, text, diagnostic, gate):
+    """Store a finished note without taking the old Desktop writer's route or model policy."""
+    from persistence.authority.admissions import raise_gate
+    from ..conversation._store.detached_results import append_completion_note
+    from ..conversation._store.local import API_BINDING_PREFIX, POLICY_PREFIX
+    from ..conversation._store.local_migration import LEGACY_PREFIX
+    from ..conversation._store.retirement import RETIRED_PREFIX
+    from ..conversation._store.sessions import _own_profile_name
+    from ._binding_history import BINDING_PREFIX
+    from ._runtime import _epoch, _session
+    from ._runtime_guards import require_idle
+
+    def guard(conn):
+        _epoch(conn, epoch)
+        raise_gate(gate)
+        row = _session(conn, sid)
+        if row['source'] != 'desktop' or not subject or row['user_id'] != subject:
+            raise AuthorityRefusal('permission_denied')
+        validate_legacy_row(_own_profile_name(holder), dict(row), subject=subject)
+        # Even an unreadable receipt remains the canonical owner's. Never use an absent
+        # route column as authority to bypass that owner or the import/deletion fences.
+        keys = tuple(prefix + sid for prefix in (POLICY_PREFIX, LEGACY_PREFIX, BINDING_PREFIX,
+                                                 API_BINDING_PREFIX, RETIRED_PREFIX))
+        if conn.execute('SELECT 1 FROM state_meta WHERE key IN (?,?,?,?,?)', keys).fetchone():
+            raise AuthorityRefusal('admission_conflict')
+        require_idle(holder, conn, [sid])
+
+    metadata = {'display_text': text, 'notification_category': 'diagnostic' if diagnostic else 'result'}
+    append_completion_note(holder, sid, delivery_id, text, 'internal_notification', metadata, guard=guard)

@@ -87,6 +87,13 @@ class SQLiteSessionBindingRepository:
         with refused():
             return _local.release_handed_off_receipts(self._store.holder(), epoch=epoch, lanes=lanes)
 
+    def note_desktop_cron_result(self, *, epoch: int, session_id: SessionId, subject: str, delivery_id: str,
+                                 text: str, diagnostic: bool, gate: AdmissionGate = None) -> None:
+        from ._local_migration import note_desktop_cron_result
+        holder = self._store.holder()
+        with refused(holder, session_id):
+            note_desktop_cron_result(holder, epoch, session_id, subject, delivery_id, text, diagnostic, gate)
+
     # Reads
 
     def target_has_history(self, session_id: str) -> bool:

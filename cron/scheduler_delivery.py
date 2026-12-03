@@ -1930,8 +1930,10 @@ def _deliver_result(
         if target["platform"] == "local":
             from gateway.session_cron import deliver_to_local_chat
             from hermes_constants import get_hermes_home
-            local_error = deliver_to_local_chat(get_hermes_home(), target["chat_id"],
-                                                cleaned_delivery_content, diagnostic=for_failure)
+            run_id = job.get("execution_id")
+            local_error = deliver_to_local_chat(
+                get_hermes_home(), target["chat_id"], cleaned_delivery_content, diagnostic=for_failure,
+                execution_id=run_id)
             if local_error:
                 delivery_errors.append(local_error)
             reached += not local_error

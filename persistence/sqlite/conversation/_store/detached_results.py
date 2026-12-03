@@ -30,15 +30,15 @@ def append_delegation_delivery(holder: StoreHolder, session_id: str, content: st
 
 
 def append_completion_note(holder: StoreHolder, session_id: str, admission_id: str, content: str, display_kind: str,
-                           metadata: dict[str, Any]) -> int:
+                           metadata: dict[str, Any], *, guard=None) -> int:
     """Record an unviewed completion's note once, keyed by its admission (stored as ``completion_admission``)."""
     return _append_detached_result(holder,
         session_id, content, display_kind, {**metadata, "completion_admission": admission_id},
-        "json_extract(m.display_metadata, '$.completion_admission') = ?", (admission_id,))
+        "json_extract(m.display_metadata, '$.completion_admission') = ?", (admission_id,), guard=guard)
 
 
 def _append_detached_result(holder: StoreHolder, session_id: str, content: str, display_kind: str, metadata: dict[str, Any],
-                            match_sql: str, params: tuple) -> int:
+                            match_sql: str, params: tuple, *, guard=None) -> int:
     """Record a result that arrived between turns as a user row once, including replay after rotation: a row
     ``match_sql`` (a condition on ``m``) finds in the compression lineage is returned instead. Check and insert
     share the writer transaction, so independent gateway processes cannot duplicate it; a live turn refuses it."""
@@ -48,6 +48,8 @@ def _append_detached_result(holder: StoreHolder, session_id: str, content: str, 
     row = _message_row_params(holder, session_id, "user", msg, None, time.time(), keep_reasoning=True)
 
     def _do(conn):
+        if guard is not None:
+            guard(conn)
         existing = conn.execute(_LINEAGE_MATCH_SQL + match_sql + " LIMIT 1", (session_id, *params)).fetchone()
         if existing is not None:
             return existing[0]

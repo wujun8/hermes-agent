@@ -285,6 +285,13 @@ class SessionBindingRepository(Protocol):
         """One write: epoch, then every receipt whose current target row now carries another route and a source in ``lanes`` is handed off: its earlier segments take the lane's identity, the conversation's title follows its head, and the receipt and its legacy binding are deleted. Returns owner to (row, source) for the receipts handed off."""
         ...
 
+    def note_desktop_cron_result(self, *, epoch: int, session_id: SessionId, subject: str, delivery_id: str,
+                                 text: str, diagnostic: bool, gate: AdmissionGate = None) -> None:
+        """Write one result per delivery into an idle, unrouted Desktop transcript explicitly owned
+        by the host subject. Check epoch, gate, profile, bindings and turn fences in the write.
+        This neither adopts the conversation nor starts a turn."""
+        ...
+
     def target_has_history(self, session_id: str) -> bool:
         """Whether ``session_id`` has a message, an admission, a worker execution or a child session."""
         ...
