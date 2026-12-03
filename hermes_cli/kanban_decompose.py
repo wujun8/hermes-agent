@@ -300,6 +300,21 @@ def _apply_fanout(task_id: str, parsed: dict, routing: _Routing, author: str) ->
     )
 
 
+def _already_decomposed(task_id: str) -> bool:
+    """True when this root already owns a fan-out.
+
+    Mirrors the guard inside :func:`decompose_triage_task`: the durable
+    ``decomposed`` event is the marker, not the child links (links can be
+    removed by hand, while the event survives unlinking and re-triage).
+    """
+    with kbc.connect_closing() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'decomposed' LIMIT 1",
+            (task_id,),
+        ).fetchone()
+    return row is not None
+
+
 def decompose_task(
     task_id: str,
     *,
@@ -312,6 +327,16 @@ def decompose_task(
     task, reason = _load_triage_task(task_id)
     if task is None:
         return DecomposeOutcome(task_id, False, reason)
+
+    # Cheap precondition before paying for the aux call: an already-decomposed
+    # root can never land another fan-out (the graph txn refuses on the same
+    # event). Cards the block-loop breaker routes back to ``triage`` would
+    # otherwise buy one discarded LLM call per dispatcher tick, forever.
+    if _already_decomposed(task_id):
+        return DecomposeOutcome(
+            task_id, False,
+            "task already decomposed; move it out of triage to stop retrying",
+        )
 
     routing = _load_routing(root_assignee=task.assignee)
     raw, reason = _call_aux(
@@ -337,7 +362,24 @@ def decompose_task(
 
 
 def list_triage_ids(*, tenant: Optional[str] = None) -> list[str]:
-    """Return task ids currently in the triage column."""
+    """Return triage task ids that can still be decomposed.
+
+    A re-triaged root keeps its durable ``decomposed`` event and the graph
+    layer refuses to fan it out again, so offering it here would spend one
+    aux call per sweep and consume an ``auto_decompose_per_tick`` slot.
+    """
     with kbc.connect_closing() as conn:
-        rows = kb.list_tasks(conn, status="triage", tenant=tenant, limit=1000)
-    return [row.id for row in rows]
+        ids = [
+            row.id for row in kb.list_tasks(conn, status="triage", tenant=tenant, limit=1000)
+        ]
+        if not ids:
+            return []
+        marks = ",".join("?" for _ in ids)
+        held = {
+            row[0] for row in conn.execute(
+                f"SELECT task_id FROM task_events "
+                f"WHERE kind = 'decomposed' AND task_id IN ({marks})",
+                ids,
+            )
+        }
+    return [tid for tid in ids if tid not in held]

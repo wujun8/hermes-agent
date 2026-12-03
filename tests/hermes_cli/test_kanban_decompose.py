@@ -250,3 +250,53 @@ def test_decompose_returns_false_when_task_not_triage(kanban_home):
     assert outcome.ok is False
 
 
+def test_decompose_skips_aux_call_when_root_already_decomposed(kanban_home):
+    """A root re-escalated to triage after a fan-out must not buy another aux
+    call: the graph transaction would refuse it anyway (block-loop -> triage
+    would otherwise spend one discarded LLM call per dispatcher tick)."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="already split", triage=True)
+
+    payload = jsonlib.dumps({
+        "fanout": True,
+        "tasks": [{"title": "child", "body": "do it", "parents": []}],
+    })
+    patches = _patch_list_profiles(["orchestrator"])
+    for p in patches:
+        p.start()
+    try:
+        with _patch_aux_client(payload):
+            first = decomp.decompose_task(tid, author="me")
+    finally:
+        for p in patches:
+            p.stop()
+    assert first.ok, first.reason
+
+    # The block-loop breaker routes a re-blocked root back to triage.
+    with kbc.connect() as conn:
+        conn.execute("UPDATE tasks SET status = 'triage' WHERE id = ?", (tid,))
+
+    with patch(
+        "agent.auxiliary_client.call_llm",
+        side_effect=AssertionError("aux LLM must not be called for an already-decomposed root"),
+    ):
+        second = decomp.decompose_task(tid, author="me")
+
+    assert second.ok is False
+    assert "already decomposed" in second.reason
+    with kbc.connect() as conn:
+        root = kb.get_task(conn, tid)
+    assert root is not None and root.status == "triage"
+
+
+def test_list_triage_ids_skips_already_decomposed_roots(kanban_home):
+    """Held roots must not consume the per-tick scan window or an
+    ``auto_decompose_per_tick`` slot."""
+    with kbc.connect() as conn:
+        eligible = kb.create_task(conn, title="fresh", triage=True)
+        held = kb.create_task(conn, title="already split", triage=True)
+        kb._append_event(conn, held, "decomposed", {"child_ids": []})
+
+    assert decomp.list_triage_ids() == [eligible]
+
+
